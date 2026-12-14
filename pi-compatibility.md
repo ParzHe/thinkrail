@@ -431,7 +431,13 @@ restart and toggle-reload regressions on upgrades.
   `settledAvailableModels`, the `provider.status` allowlist omits it, and `startLogin` refuses it. Agent resolution uses the calling parent's retained
   generation's filtered candidates; the delegation service separately refuses the provider at child
   and resource admission, including reopen and the actual SDK-selected fallback before extensions
-  start. Both portable hooks are optional and preserve standalone pi behavior.
+  start. Both portable hooks are optional and preserve standalone pi behavior. Parent sessions set
+  their unavailable-model state before binding extensions and check that same state at `prompt` and
+  turn-triggering `sendCustomMessage`: SDK extension sends otherwise bypass host entry points. Re-check
+  those public send-method paths on upgrades; display-only custom messages remain appendable.
+  Direct extension compaction must honor the same unavailable state before abort/auth work, and
+  parent/child `setModel` admission must reject hidden providers before auth or transcript writes.
+  Re-check the SDK extension callbacks' dispatch through those session methods on upgrades.
   Portable delegation applies its optional policy through a child-local runtime view, leaving borrowed
   runtimes and hooks-absent standalone services unchanged. Re-check that runtime request methods still
   preserve `this` through credential resolution and routing, use ordinary properties rather than

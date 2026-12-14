@@ -139,7 +139,7 @@ import {
 	showPendingMcpReload,
 	watchMcpStatus,
 } from "./mcpSessions";
-import { refreshModelListings } from "./modelAvailability";
+import { isHiddenProvider, refreshModelListings } from "./modelAvailability";
 import { createPiSettings } from "./packages";
 import {
 	getPiRuntimeGeneration,
@@ -1157,6 +1157,10 @@ function admitRun(entry: Entry): void {
 	if (entry.reloadRunning) {
 		throw new Error("The chat is reloading its resources — try again in a moment.");
 	}
+	assertModelAvailable(entry);
+}
+
+function assertModelAvailable(entry: Entry): void {
 	const unavailable = entry.unavailableModel;
 	if (unavailable === "unoffered") {
 		throw new Error("No model is selected for this chat. Choose a model to continue.");
@@ -1298,6 +1302,7 @@ async function prepareSessionEntry(
 	subagents: Subagents,
 	toolResponseWaiters: ToolResponseWaiters,
 	mcpHost: McpSessionHost,
+	unavailableModel: UnavailableModel | undefined,
 	lastSettlement: AgentSettlement | null | undefined = undefined,
 ): Promise<PreparedSessionEntry> {
 	const { sessionId } = session;
@@ -1336,7 +1341,7 @@ async function prepareSessionEntry(
 		toolResponseWaiters,
 		mcpHost,
 		extraUsageWarned: false,
-		unavailableModel: undefined,
+		unavailableModel,
 	};
 	entry.commandHistory = archiveCommandHistory(
 		workspaceId,
@@ -1431,6 +1436,29 @@ async function prepareSessionEntry(
 			notifyExtensionError(sessionId, failure);
 	};
 
+	const prompt = session.prompt.bind(session);
+	session.prompt = async (...args) => {
+		assertModelAvailable(entry);
+		return prompt(...args);
+	};
+	const compact = session.compact.bind(session);
+	session.compact = async (...args) => {
+		assertModelAvailable(entry);
+		return compact(...args);
+	};
+	const setModel = session.setModel.bind(session);
+	session.setModel = async (model, ...args) => {
+		if (isHiddenProvider(model.provider)) {
+			throw new Error(`Unknown or unavailable model: ${model.provider}/${model.id}`);
+		}
+		return setModel(model, ...args);
+	};
+	const sendCustomMessage = session.sendCustomMessage.bind(session);
+	session.sendCustomMessage = async (message, options) => {
+		if (options?.triggerTurn) assertModelAvailable(entry);
+		return sendCustomMessage(message, options);
+	};
+
 	try {
 		watchMcpStatus(sessionId);
 		await session.bindExtensions({
@@ -1495,6 +1523,7 @@ async function registerSession(
 		subagents,
 		toolResponseWaiters,
 		mcpHost,
+		unavailableModel,
 	);
 	if (
 		!workspaceAcceptsSessions(workspaceId, lifecycleToken) ||
@@ -1503,7 +1532,6 @@ async function registerSession(
 		abandonPreparedEntry(prepared.entry);
 		throw new Error(`Workspace is unavailable: ${workspaceId}`);
 	}
-	prepared.entry.unavailableModel = unavailableModel;
 	prepared.entry.registered = true;
 	sessions.set(session.sessionId, prepared.entry);
 	if (preparingEntries.get(session.sessionId) === prepared.entry)

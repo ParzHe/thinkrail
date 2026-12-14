@@ -147,7 +147,19 @@ re-opened transcripts provider-valid.
     of the runtime that is not in `settledAvailableModels` (a hidden provider's, or one the account is not
     served) the chat reports
     `model: null` and `admitRun` rejects runs with "No model is selected for this chat" until
-    `setSessionModel` succeeds. When pi finds nothing, `session.model` is pi-agent-core's `unknown`
+    `setSessionModel` succeeds. This same entry-owned unavailable state is initialized before binding
+    extensions, including `session_start` and `resources_discover`. A promise-rejecting wrapper at the
+    session's `prompt` method checks only that state, so extension `pi.sendUserMessage` cannot bypass
+    admission either during startup or after registration; turn-triggering `sendCustomMessage` checks
+    the same state while display-only messages stay appendable. The bound async `compact` wrapper checks
+    that state before pi can abort work, resolve auth, or mutate the transcript, including ordinary
+    extension `ctx.compact` calls. The bound async `setModel` wrapper rejects `isHiddenProvider` before
+    pi checks auth or records a model change, including extension `pi.setModel` during startup. It does
+    not revalidate general account availability or introduce a model cache. Pi's own error handler (or
+    compaction callback) receives the rejection.
+    It must not check the resource-reload gate: allowed extension prompts during startup/reload remain
+    valid. No extra model-policy snapshot or owner is introduced; an explicit allowed `setSessionModel`
+    clears the same state. When pi finds nothing, `session.model` is pi-agent-core's `unknown`
     placeholder, which is no runtime model: that state is left as it was, because a chat without any model
     must still accept an answer to a pending question (the first version of this guard treated the
     placeholder as an unoffered pick and broke exactly that; the no-agent e2e suite caught it).

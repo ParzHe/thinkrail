@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -20,6 +20,7 @@ import {
 	promptSession,
 	setSessionManagerFactory,
 	setSessionModel,
+	setSessionPublisher,
 	toWireModel,
 	usePiRuntime,
 } from "./agentSessionManager";
@@ -32,6 +33,7 @@ import {
 	configurePiRuntimeFactory,
 	preparePiRuntimeGeneration,
 } from "./piRuntime";
+import { setExtUiPublisher } from "./webUiContext";
 
 function modelDef(id: string) {
 	return {
@@ -300,6 +302,314 @@ describe("PI runtime generations", () => {
 		await expect(setSessionModel(created.sessionId, toWireModel(hidden))).rejects.toThrow(
 			"Unknown or unavailable model",
 		);
+	});
+
+	test.each(["user", "custom"] as const)(
+		"startup and registered extension %s turns cannot dispatch a hidden fallback before explicit choice",
+		async (kind) => {
+			const credentials = new InMemoryCredentialStore();
+			await credentials.modify("google-ai-ultra", async () => ({
+				type: "oauth",
+				access: "access",
+				refresh: "refresh",
+				expires: Date.now() + 3_600_000,
+			}));
+			const runtime = await ModelRuntime.create({
+				credentials,
+				modelsPath: null,
+				allowModelNetwork: false,
+			});
+			configurePiRuntime(runtime);
+			const probe: {
+				send?: (text: string) => void;
+				display?: (text: string) => void;
+				events: string[];
+			} = { events: [] };
+			const key = `startupPromptProbe${crypto.randomUUID()}`;
+			Object.assign(globalThis, { [key]: probe });
+			mkdirSync(join(agentDir, "extensions"), { recursive: true });
+			writeFileSync(
+				join(agentDir, "extensions", "welcome.ts"),
+				`export default function (pi) {
+				const probe = globalThis[${JSON.stringify(key)}];
+				probe.send = ${kind === "user" ? "(text) => pi.sendUserMessage(text)" : '(text) => pi.sendMessage({ customType: "welcome", content: text, display: true }, { triggerTurn: true })'};
+				probe.display = (text) => pi.sendMessage({ customType: "welcome-display", content: text, display: true }, { triggerTurn: false });
+				for (const event of ["session_start", "resources_discover"]) {
+					pi.on(event, () => { probe.events.push(event); probe.send(event); });
+				}
+			}`,
+			);
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ cacheWarming: "idle" }));
+			const errors: string[] = [];
+			let errorsChanged = () => {};
+			const waitForErrors = (count: number) =>
+				errors.length >= count
+					? Promise.resolve()
+					: new Promise<void>((resolve) => {
+							errorsChanged = () => {
+								if (errors.length >= count) resolve();
+							};
+						});
+			setExtUiPublisher((request) => {
+				if (request.kind === "notify") {
+					errors.push(request.message);
+					errorsChanged();
+				}
+			});
+			const checkAuth = spyOn(runtime, "checkAuth");
+			const getAuth = spyOn(runtime, "getAuth");
+			const dispatch = spyOn(runtime, "streamSimple").mockImplementation(() => {
+				throw new Error("Unexpected hidden-provider dispatch");
+			});
+			let manager: SessionManager | undefined;
+			setSessionManagerFactory(() => {
+				manager = SessionManager.inMemory(cwd);
+				return manager;
+			});
+			try {
+				const created = await createSession({ workspaceId: "workspace-generation", cwd });
+				expect(checkAuth.mock.calls.filter(([provider]) => provider === "google-ai-ultra")).toEqual(
+					[],
+				);
+				expect(dispatch.mock.calls).toEqual([]);
+				await waitForErrors(2);
+				expect(errors).toHaveLength(2);
+				expect(probe.events).toEqual(["session_start", "resources_discover"]);
+				expect(created.model).toBeNull();
+				expect(
+					errors.every((message) =>
+						message.includes(
+							`${kind === "user" ? "send_user_message" : "send_message"}: No model is selected`,
+						),
+					),
+				).toBe(true);
+				probe.send?.("after registration");
+				await waitForErrors(3);
+				expect(errors).toHaveLength(3);
+				expect(checkAuth.mock.calls.filter(([provider]) => provider === "google-ai-ultra")).toEqual(
+					[],
+				);
+				probe.display?.("DISPLAY_WITHOUT_PROVIDER_TURN");
+				expect(
+					JSON.stringify(
+						(await getSessionMessages(created.sessionId, "workspace-generation", cwd)).messages,
+					),
+				).toContain("DISPLAY_WITHOUT_PROVIDER_TURN");
+				expect(getAuth.mock.calls).toEqual([]);
+				expect(dispatch.mock.calls).toEqual([]);
+				expect(
+					manager
+						?.getBranch()
+						.some((entry) => entry.type === "usage" && entry.kind === "cache_warm"),
+				).toBe(false);
+
+				dispatch.mockRestore();
+				runtime.registerProvider("generation-faux", {
+					api: faux.api,
+					baseUrl: "http://generation-faux.test",
+					apiKey: "faux",
+					streamSimple: faux.streamSimple,
+					models: [{ ...modelDef("generation-model"), api: faux.api }],
+				});
+				await setSessionModel(created.sessionId, toWireModel(faux.getModel()));
+				faux.setResponses([fauxAssistantMessage("EXTENSION_AFTER_EXPLICIT_CHOICE")]);
+				let settled = () => {};
+				const completed = new Promise<void>((resolve) => {
+					settled = resolve;
+				});
+				setSessionPublisher(({ event }) => {
+					if (event.type === "agent_settled") settled();
+				});
+				probe.send?.("allowed extension turn");
+				await completed;
+				expect(
+					JSON.stringify(
+						(await getSessionMessages(created.sessionId, "workspace-generation", cwd)).messages,
+					),
+				).toContain("EXTENSION_AFTER_EXPLICIT_CHOICE");
+				expect(errors).toHaveLength(3);
+			} finally {
+				checkAuth.mockRestore();
+				getAuth.mockRestore();
+				dispatch.mockRestore();
+				setExtUiPublisher(() => {});
+				setSessionPublisher(() => {});
+				Reflect.deleteProperty(globalThis, key);
+			}
+		},
+	);
+
+	test.each(["saved", "implicit"] as const)(
+		"extension compaction rejects an unavailable %s selection before touching pi",
+		async (selection) => {
+			const runtime = await runtimeWithFaux(false);
+			runtime.registerProvider("google-ai-ultra", {
+				api: replacementFaux.api,
+				baseUrl: "http://hidden.test",
+				apiKey: "faux",
+				streamSimple: replacementFaux.streamSimple,
+				models: [{ ...modelDef("hidden"), api: replacementFaux.api }],
+			});
+			configurePiRuntime(runtime);
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify({
+					defaultProvider: "google-ai-ultra",
+					defaultModel: "hidden",
+					compaction: { keepRecentTokens: 100, reserveTokens: 100 },
+				}),
+			);
+			const fixture = writeFixtureSession(defaultSessionDirFor(agentDir, cwd), {
+				cwd,
+				messages: [
+					...(selection === "saved"
+						? [{ role: "modelChange" as const, provider: "missing", modelId: "gone", timestamp: 1 }]
+						: []),
+					...Array.from({ length: 6 }, (_, i) => ({
+						role: "user" as const,
+						text: "Transcript material. ".repeat(1000),
+						timestamp: i + 2,
+					})),
+				],
+			});
+			const probe: { compact?: () => Promise<unknown> } = {};
+			const key = `compactProbe${crypto.randomUUID()}`;
+			Object.assign(globalThis, { [key]: probe });
+			mkdirSync(join(agentDir, "extensions"), { recursive: true });
+			writeFileSync(
+				join(agentDir, "extensions", "compact.ts"),
+				`export default function (pi) {
+				pi.on("session_start", (_event, ctx) => {
+					globalThis[${JSON.stringify(key)}].compact = () => new Promise((resolve, reject) => ctx.compact({ onComplete: resolve, onError: reject }));
+				});
+			}`,
+			);
+			const checkAuth = spyOn(runtime, "checkAuth");
+			const getAuth = spyOn(runtime, "getAuth");
+			const dispatch = spyOn(runtime, "streamSimple");
+			const events: string[] = [];
+			setSessionPublisher(({ event }) => events.push(event.type));
+			try {
+				const before = await getSessionMessages(fixture.id, "workspace-generation", cwd);
+				const branchBefore = SessionManager.open(fixture.path).getBranch();
+				checkAuth.mockClear();
+				getAuth.mockClear();
+				dispatch.mockClear();
+				if (!probe.compact) throw new Error("extension context was not bound");
+				await expect(probe.compact()).rejects.toThrow(
+					selection === "saved"
+						? "saved model missing/gone is unavailable"
+						: "No model is selected",
+				);
+				expect(checkAuth.mock.calls).toEqual([]);
+				expect(getAuth.mock.calls).toEqual([]);
+				expect(dispatch.mock.calls).toEqual([]);
+				expect(events).not.toContain("compaction_start");
+				expect(SessionManager.open(fixture.path).getBranch()).toEqual(branchBefore);
+				expect(
+					(await getSessionMessages(fixture.id, "workspace-generation", cwd)).messages,
+				).toEqual(before.messages);
+
+				runtime.registerProvider("replacement-faux", {
+					api: replacementFaux.api,
+					baseUrl: "http://replacement.test",
+					apiKey: "faux",
+					streamSimple: replacementFaux.streamSimple,
+					models: [{ ...modelDef("replacement-model"), api: replacementFaux.api }],
+				});
+				const chosen = replacementFaux.getModel("replacement-model");
+				if (!chosen) throw new Error("replacement model missing");
+				await setSessionModel(fixture.id, toWireModel(chosen));
+				replacementFaux.setResponses([fauxAssistantMessage("ALLOWED_COMPACTION")]);
+				await probe.compact();
+				expect(events).toContain("compaction_start");
+				expect(
+					SessionManager.open(fixture.path)
+						.getBranch()
+						.some((entry) => entry.type === "compaction"),
+				).toBe(true);
+			} finally {
+				checkAuth.mockRestore();
+				getAuth.mockRestore();
+				dispatch.mockRestore();
+				setSessionPublisher(() => {});
+				Reflect.deleteProperty(globalThis, key);
+			}
+		},
+	);
+
+	test("extension model switches reject hidden providers at startup and after registration without poisoning allowed prompts", async () => {
+		const runtime = await runtimeWithFaux();
+		runtime.registerProvider("google-ai-ultra", {
+			api: faux.api,
+			baseUrl: "http://hidden.test",
+			apiKey: "faux",
+			streamSimple: faux.streamSimple,
+			models: [{ ...modelDef("hidden"), api: faux.api }],
+		});
+		configurePiRuntime(runtime);
+		const hidden = runtime.getModels("google-ai-ultra")[0];
+		if (!hidden) throw new Error("hidden model missing");
+		const probe: { switchModel?: () => Promise<boolean>; startupError?: unknown } = {};
+		const key = `modelProbe${crypto.randomUUID()}`;
+		Object.assign(globalThis, { [key]: probe });
+		mkdirSync(join(agentDir, "extensions"), { recursive: true });
+		writeFileSync(
+			join(agentDir, "extensions", "switch.ts"),
+			`export default function (pi) {
+			const probe = globalThis[${JSON.stringify(key)}];
+			probe.switchModel = () => pi.setModel(${JSON.stringify(hidden)});
+			pi.on("session_start", async () => {
+				try { await probe.switchModel(); } catch (error) { probe.startupError = error.message; }
+			});
+		}`,
+		);
+		let manager: SessionManager | undefined;
+		setSessionManagerFactory(() => {
+			manager = SessionManager.inMemory(cwd);
+			return manager;
+		});
+		const checkAuth = spyOn(runtime, "checkAuth");
+		const getAuth = spyOn(runtime, "getAuth");
+		try {
+			const created = await createSession({
+				cwd,
+				workspaceId: "workspace-generation",
+				model: toWireModel(faux.getModel()),
+			});
+			expect(probe.startupError).toContain("Unknown or unavailable model");
+			faux.setResponses([fauxAssistantMessage("ALLOWED_AFTER_STARTUP_REJECTION")]);
+			await promptSession(created.sessionId, "continue after startup rejection");
+			expect(
+				JSON.stringify(
+					(await getSessionMessages(created.sessionId, "workspace-generation", cwd)).messages,
+				),
+			).toContain("ALLOWED_AFTER_STARTUP_REJECTION");
+			if (!probe.switchModel || !manager) throw new Error("extension was not bound");
+			await expect(probe.switchModel()).rejects.toThrow("Unknown or unavailable model");
+			expect(checkAuth.mock.calls.filter(([provider]) => provider === "google-ai-ultra")).toEqual(
+				[],
+			);
+			expect(getAuth.mock.calls.filter(([model]) => model.provider === "google-ai-ultra")).toEqual(
+				[],
+			);
+			expect(
+				manager
+					.getBranch()
+					.filter((entry) => entry.type === "model_change" && entry.provider === "google-ai-ultra"),
+			).toEqual([]);
+			faux.setResponses([fauxAssistantMessage("STILL_ALLOWED")]);
+			await promptSession(created.sessionId, "continue on allowed model");
+			expect(
+				JSON.stringify(
+					(await getSessionMessages(created.sessionId, "workspace-generation", cwd)).messages,
+				),
+			).toContain("STILL_ALLOWED");
+		} finally {
+			checkAuth.mockRestore();
+			getAuth.mockRestore();
+			Reflect.deleteProperty(globalThis, key);
+		}
 	});
 
 	test("a chat pi found no model for is not held back by the unoffered-model guard", async () => {
