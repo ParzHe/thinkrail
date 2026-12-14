@@ -171,6 +171,48 @@ shutdown release barriers; and finalized outcomes after a shrinking compaction.
 - The contract types themselves (incl. `DelegationError`/`DelegationErrorCode`) — enumerated and
   documented in place in `src/types.ts`, not restated here.
 
+## Provider admission
+
+`DelegationBindings.isProviderAllowed?(providerId: string): boolean` is a synchronous,
+service-wide provider-only admission and runtime authorization hook. Omission preserves portable Pi behavior. False rejects
+with `DelegationError("model-unavailable", …)`, never model substitution. Explicit and inherited
+parent references are checked before runtime/session preparation; resource defaults are checked
+before context preparation and again by exact model validation. Validation, effective create overrides
+and reopen all check admission; reopen refuses before transcript opening or repair. Refusals produce
+no registered child or lifecycle event and retain existing preparation/release cleanup.
+
+The actual SDK-selected model is checked inside assembly's cleanup-protected block before model
+recording or extension binding. Installed Pi 1.9.1 `core/sdk.js` selects implicit defaults using
+`findInitialModel` and snapshot-only `hasConfiguredAuth`/`getAvailableSnapshot`; construction does
+not resolve request auth or dispatch a request. Its `CacheWarmer` starts inactive and is started only
+by the agent's request stream callback, not by construction or restored history. Thus implicit
+selection can be checked here without a second default selector. Rejected constructed sessions use
+the existing shutdown/dispose path; borrowed runtimes remain untouched.
+
+Before every `createAgentSession`, assembly supplies a child-local runtime view when the hook is
+bound, covering parent-retained, service-bound, self-created lineage and resource registry runtimes.
+Without the hook the original runtime is passed unchanged. The view checks both `getAuth` overloads
+before invoking runtime credential resolution (including provider-only auth used by MCP), and checks
+`resolveModel` input and its returned physical provider before dispatch. Each router is called exactly
+once. Policy is consulted live, not cached: a later denial stops an already-created child's next auth
+or routed request, and a later allowance restores normal behavior. This adds no account certification,
+policy ownership, new binding or runtime-generation substitution. Independent services may wrap the
+same borrowed runtime without modifying it or sharing policy state.
+
+The view preserves the receiver for ordinary methods, so Pi's internal `streamSimple` → `resolveModel`
+and `prepareRequest` → `getAuth` calls traverse the guards rather than bypassing them through methods
+bound to the original runtime. Compatibility evidence is Pi 1.9.1 `core/model-runtime.js`: methods use
+ordinary TypeScript-private properties, not ECMAScript `#private` fields or receiver-branded state.
+A Pi upgrade introducing branded receivers or original-instance-bound request methods requires
+revisiting this adapter; integration tests exercise real virtual routing and direct streaming.
+
+When admission is bound, assembly wraps the session's async `setModel` before extension binding.
+Every extension `pi.setModel` switch (including `session_start` and later hooks) checks the candidate
+provider before Pi performs auth checks, mutates selection or records the switch. Refusal leaves the
+model and transcript unchanged; admitted switches retain Pi's behavior. Without the hook, `setModel`
+is untouched. Delegated compaction uses the session's selected model, so a refused provider cannot
+become its compaction model; no separate compaction guard or policy state is needed.
+
 ## Boundary
 
 - **Allowed deps:** the pi SDK (`@earendil-works/pi-coding-agent`, `@earendil-works/pi-ai`) as

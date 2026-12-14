@@ -12,6 +12,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { captureBranch, captureSession, forkCaptured } from "./history";
 import { scanReplayTools } from "./replayTools";
+import { withProviderPolicy } from "./runtime-policy";
 import { assertSlots, Semaphore } from "./semaphore";
 import {
 	assertSegment,
@@ -797,6 +798,11 @@ export function createDelegationService(bindings: DelegationBindings): Delegatio
 	const trustOf = (context: { isProjectTrusted?: () => boolean }): boolean =>
 		context.isProjectTrusted?.() ?? true;
 
+	function assertProviderAllowed(providerId: string): void {
+		if (bindings.isProviderAllowed?.(providerId) === false)
+			throw new DelegationError("model-unavailable", `Provider ${providerId} is unavailable`);
+	}
+
 	async function assemble(
 		options: SessionOptions,
 		cwd: string,
@@ -845,7 +851,7 @@ export function createDelegationService(bindings: DelegationBindings): Delegatio
 
 		const { session } = await createAgentSession({
 			cwd,
-			modelRuntime: runtime,
+			modelRuntime: withProviderPolicy(runtime, bindings.isProviderAllowed),
 			sessionManager: manager,
 			settingsManager,
 			resourceLoader,
@@ -867,6 +873,14 @@ export function createDelegationService(bindings: DelegationBindings): Delegatio
 		});
 		try {
 			const effectiveModel = session.model;
+			if (effectiveModel) assertProviderAllowed(effectiveModel.provider);
+			if (bindings.isProviderAllowed) {
+				const setModel = session.setModel.bind(session);
+				session.setModel = async (model, options) => {
+					assertProviderAllowed(model.provider);
+					return setModel(model, options);
+				};
+			}
 			const savedContext = manager.buildSessionContext();
 			if (
 				effectiveModel &&
@@ -936,6 +950,8 @@ export function createDelegationService(bindings: DelegationBindings): Delegatio
 				"unknown-parent",
 				`Parent session ${parentSessionId} is not live — children derive their defaults from a live parent`,
 			);
+		const reference = options.model ?? parent.model;
+		if (reference) assertProviderAllowed(reference.provider);
 		const runtime = parent.modelRuntime ?? (await getFallbackRuntime(parentSessionId, parent));
 		const model = options.model
 			? runtime.getModel(options.model.provider, options.model.id)
@@ -1008,6 +1024,7 @@ export function createDelegationService(bindings: DelegationBindings): Delegatio
 		if (!reference || typeof reference.provider !== "string" || typeof reference.id !== "string") {
 			throw new DelegationError("model-unavailable", "An effective resource model is required");
 		}
+		assertProviderAllowed(reference.provider);
 		if (context.unsupportedProviders.has(reference.provider))
 			throw new DelegationError(
 				"unsupported-auth",
@@ -1023,6 +1040,7 @@ export function createDelegationService(bindings: DelegationBindings): Delegatio
 	}
 
 	async function prepareContext(input: ResourceContextInput): Promise<PreparedContext> {
+		if (input.model) assertProviderAllowed(input.model.provider);
 		const defaults = {
 			cwd: input.cwd,
 			...(input.model ? { model: { ...input.model } } : {}),

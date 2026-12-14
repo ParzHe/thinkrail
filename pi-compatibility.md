@@ -429,6 +429,11 @@ restart and toggle-reload regressions on upgrades.
   `builtinProviders()` for that reason, and `ModelRuntime.create` has no option to leave it out. The host
   therefore hides it (a product decision, not a defect workaround): its models never pass
   `settledAvailableModels`, the `provider.status` allowlist omits it, and `startLogin` refuses it.
+  Portable delegation applies its optional policy through a child-local runtime view, leaving borrowed
+  runtimes and hooks-absent standalone services unchanged. Re-check that runtime request methods still
+  preserve `this` through credential resolution and routing, use ordinary properties rather than
+  branded `#private` fields, and are not bound to the original instance. Run the portable
+  `runtime-policy.test.ts` real-route/direct-stream/shared-runtime regressions on upgrades.
   **Removal gate:** ThinkRail registers its own Google client and adds the provider with it (pi-ai's
   `googleAiUltraProvider(client)`), or upstream confirms that pi's client covers applications embedding
   the SDK. On upgrades re-check that `model-runtime.js` still registers it under that id, and whether a

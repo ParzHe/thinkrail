@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
 	copyFileSync,
@@ -1028,4 +1028,62 @@ test("native extension providers are replayed opaquely without an extension-prov
 	native.setResponses([fauxAssistantMessage("NATIVE_REPLAY")]);
 	expect((await child.runQueued("later native")).finalText).toBe("NATIVE_REPLAY");
 	await resource.release();
+});
+
+test("provider admission covers resource defaults, validation, overrides and reopen before repair", async () => {
+	const borrowed = await isolatedRuntime();
+	let dispatches = 0;
+	borrowed.registerProvider(model.provider, {
+		api: faux.api,
+		baseUrl: "http://faux.local",
+		apiKey: "synthetic",
+		streamSimple: (...args) => {
+			dispatches++;
+			return faux.streamSimple(...args);
+		},
+		models: faux.models,
+	});
+	const auth = spyOn(borrowed, "getAuth");
+	let allowed = true;
+	const core = createDelegationService({
+		delegationRoot: root,
+		scope: `scope-${serial++}`,
+		isProviderAllowed: (provider) => allowed && provider === model.provider,
+	});
+	const input = { ...context(), modelRuntime: borrowed };
+	let owner = await core.registerResource("admission", input);
+	try {
+		const child = await owner.createChild(spec);
+		faux.setResponses([fauxAssistantMessage("PERSISTED")]);
+		await child.runQueued("persist");
+		const { sessionFile, ...birth } = child.record;
+		await child.dispose();
+		SessionManager.open(sessionFile).appendMessage(
+			fauxAssistantMessage(fauxToolCall("unfinished", {})),
+		);
+		const bytes = readFileSync(sessionFile);
+		const dispatchBaseline = dispatches;
+		const authBaseline = auth.mock.calls.length;
+		allowed = false;
+		await code(owner.createChild({ ...spec, session: { tools: [] } }), "model-unavailable");
+		await owner.release();
+		await code(core.registerResource("admission", input), "model-unavailable");
+		owner = await core.registerResource("admission", { ...input, model: undefined });
+		await code(owner.validateModels([model]), "model-unavailable");
+		await code(owner.createChild(spec), "model-unavailable");
+		await code(owner.reopenChild({ birth, session: sessionOptions }), "model-unavailable");
+		expect(readFileSync(sessionFile)).toEqual(bytes);
+		expect(dispatches - dispatchBaseline).toBe(0);
+		expect(auth.mock.calls.length - authBaseline).toBe(0);
+		allowed = true;
+		const reopened = await owner.reopenChild({ birth, session: sessionOptions });
+		faux.setResponses([fauxAssistantMessage("RETRY_ALLOWED")]);
+		expect((await reopened.runQueued("retry")).finalText).toBe("RETRY_ALLOWED");
+		await owner.release();
+		owner = await core.registerResource("admission", input);
+		await owner.validateModels([model]);
+	} finally {
+		await owner.release();
+		auth.mockRestore();
+	}
 });

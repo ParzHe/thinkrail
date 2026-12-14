@@ -194,6 +194,7 @@ export type ParentContext = Pick<ExtensionContext, "cwd" | "model" | "thinkingLe
 	};
 
 export interface DelegationBindings {
+	isProviderAllowed?: (providerId: string) => boolean;
 	resolveParent?: (sessionId: string) => ParentContext | undefined;
 	delegationRoot?: string;
 	scope?: string;

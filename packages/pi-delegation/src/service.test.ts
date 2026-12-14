@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +13,7 @@ import {
 	type AgentSession,
 	createAgentSession,
 	DefaultResourceLoader,
+	type ExtensionContext,
 	getAgentDir,
 	ModelRegistry,
 	ModelRuntime,
@@ -1796,3 +1797,243 @@ test("parent-owned children can opt into captured history without inheriting its
 		await child.dispose();
 	}
 });
+
+test.each(["explicit", "inherited", "implicit"] as const)(
+	"provider admission refuses %s selection without auth, dispatch or child events",
+	async (selection) => {
+		const deniedRuntime = await ModelRuntime.create({
+			credentials: new InMemoryCredentialStore(),
+			modelsPath: null,
+			allowModelNetwork: false,
+		});
+		let dispatches = 0;
+		const denied = registerFauxProvider(deniedRuntime, "denied", {
+			onRequestHeaders: () => dispatches++,
+		});
+		const deniedModel = deniedRuntime.getModel("denied", "denied");
+		if (!deniedModel) throw new Error("Missing denied fixture");
+		const auth = spyOn(deniedRuntime, "getAuth");
+		let extensions = 0;
+		let shutdowns = 0;
+		const lifecycle: LifecycleEvent[] = [];
+		let fallbackCalls = 0;
+		const core = createDelegationService({
+			delegationRoot,
+			scope: `deny-${selection}`,
+			resolveParent: () => ({
+				cwd: parentCwd,
+				model: selection === "implicit" ? undefined : deniedModel,
+				thinkingLevel: "off",
+				...(selection === "implicit" ? { modelRuntime: deniedRuntime } : {}),
+			}),
+			modelRuntime: () => {
+				fallbackCalls++;
+				return deniedRuntime;
+			},
+			isProviderAllowed: (provider) => provider !== "denied",
+			buildChildSettings: () => SettingsManager.inMemory({ cacheWarming: "idle" }),
+			childBaseExtensionFactories: [
+				(pi) => {
+					pi.on("session_start", () => {
+						extensions++;
+					});
+					pi.on("session_shutdown", () => {
+						shutdowns++;
+					});
+				},
+			],
+		});
+		core.onLifecycle((event) => lifecycle.push(event));
+		try {
+			await expect(
+				core.createChild(
+					subagentSpec({
+						session: {
+							tools: [],
+							...(selection === "explicit" ? { model: { provider: "denied", id: "denied" } } : {}),
+						},
+					}),
+				),
+			).rejects.toMatchObject({ code: "model-unavailable" });
+			expect(core.childrenOf(parent.sessionId)).toEqual([]);
+			expect(lifecycle).toEqual([]);
+			expect(extensions).toBe(0);
+			expect(shutdowns).toBe(selection === "implicit" ? 1 : 0);
+			expect(fallbackCalls).toBe(0);
+			expect(dispatches).toBe(0);
+			expect(auth).not.toHaveBeenCalled();
+			await core.disposeChildrenOf(parent.sessionId);
+			const allowed = createDelegationService({
+				delegationRoot,
+				resolveParent: () => ({
+					cwd: parentCwd,
+					model: deniedModel,
+					thinkingLevel: "off",
+					modelRuntime: deniedRuntime,
+				}),
+			});
+			const child = await allowed.createChild(subagentSpec());
+			denied.setResponses([fauxAssistantMessage("STANDALONE_ALLOWED")]);
+			expect((await child.runQueued("run without admission hook")).finalText).toBe(
+				"STANDALONE_ALLOWED",
+			);
+			expect(dispatches).toBe(1);
+			await child.dispose();
+			await allowed.disposeChildrenOf(parent.sessionId);
+		} finally {
+			await core.disposeChildrenOf(parent.sessionId);
+			auth.mockRestore();
+		}
+	},
+);
+
+test.each(["session_start", "before_agent_start"] as const)(
+	"extension pi.setModel admission in %s precedes auth and transcript mutation",
+	async (hook) => {
+		const switchingRuntime = await ModelRuntime.create({
+			credentials: new InMemoryCredentialStore(),
+			modelsPath: null,
+			allowModelNetwork: false,
+		});
+		const dispatches: string[] = [];
+		const providers = ["initial", "hidden", "denied", "allowed"].map((id) =>
+			registerFauxProvider(switchingRuntime, id, {
+				onRequestHeaders: () => dispatches.push(id),
+			}),
+		);
+		const model = (id: string) => {
+			const found = switchingRuntime.getModel(id, id);
+			if (!found) throw new Error(`Missing ${id} fixture`);
+			return found;
+		};
+		const auth = spyOn(switchingRuntime, "getAuth");
+		const checkAuth = spyOn(switchingRuntime, "checkAuth");
+		const refused: unknown[] = [];
+		const unchanged: boolean[] = [];
+		const selected: string[] = [];
+		let switchAllowed = async (): Promise<boolean> => false;
+		const core = createDelegationService({
+			delegationRoot,
+			scope: `extension-switch-${hook}`,
+			resolveParent: () => ({
+				cwd: parentCwd,
+				model: model("initial"),
+				thinkingLevel: "off",
+				modelRuntime: switchingRuntime,
+			}),
+			isProviderAllowed: (provider) => provider !== "hidden" && provider !== "denied",
+			buildChildSettings: () => SettingsManager.inMemory({ cacheWarming: "idle" }),
+			childBaseExtensionFactories: [
+				(pi) => {
+					switchAllowed = () => pi.setModel(model("allowed"));
+					pi.on("model_select", (event) => {
+						selected.push(event.model.provider);
+					});
+					const attemptSwitch = async (_event: unknown, ctx: ExtensionContext) => {
+						for (const provider of ["hidden", "denied"]) {
+							const before = JSON.stringify(ctx.sessionManager.getEntries());
+							const previousModel = ctx.model;
+							try {
+								await pi.setModel(model(provider));
+							} catch (error) {
+								refused.push(error);
+							}
+							unchanged.push(
+								ctx.model === previousModel &&
+									JSON.stringify(ctx.sessionManager.getEntries()) === before,
+							);
+						}
+					};
+					if (hook === "session_start") pi.on("session_start", attemptSwitch);
+					else pi.on("before_agent_start", attemptSwitch);
+				},
+			],
+		});
+		try {
+			const child = await core.createChild(subagentSpec());
+			providers[0]?.setResponses([fauxAssistantMessage("INITIAL")]);
+			expect((await child.runQueued("exercise extension switch")).finalText).toBe("INITIAL");
+			expect(refused).toHaveLength(2);
+			for (const error of refused) expect(error).toMatchObject({ code: "model-unavailable" });
+			expect(unchanged).toEqual([true, true]);
+			expect(selected).toEqual([]);
+			expect(dispatches).toEqual(["initial"]);
+			for (const provider of ["hidden", "denied"]) {
+				expect(auth.mock.calls.filter(([model]) => model.provider === provider)).toEqual([]);
+				expect(checkAuth.mock.calls.filter(([id]) => id === provider)).toEqual([]);
+			}
+			expect(await switchAllowed()).toBe(true);
+			expect(selected).toEqual(["allowed"]);
+			providers[3]?.setResponses([fauxAssistantMessage("SWITCHED")]);
+			expect((await child.runQueued("run admitted model")).finalText).toBe("SWITCHED");
+			expect(dispatches).toEqual(["initial", "allowed"]);
+			const history = SessionManager.open(child.record.sessionFile).getEntries();
+			expect(
+				history.filter((entry) => entry.type === "model_change").map((entry) => entry.provider),
+			).toEqual(["initial", "allowed"]);
+		} finally {
+			await core.disposeChildrenOf(parent.sessionId);
+			auth.mockRestore();
+			checkAuth.mockRestore();
+		}
+	},
+);
+
+test.each(["admitted", "standalone"] as const)(
+	"extension model switches retain Pi behavior when %s",
+	async (mode) => {
+		const switchingRuntime = await ModelRuntime.create({
+			credentials: new InMemoryCredentialStore(),
+			modelsPath: null,
+			allowModelNetwork: false,
+		});
+		const initial = registerFauxProvider(switchingRuntime, `initial-${mode}`);
+		const next = registerFauxProvider(switchingRuntime, `next-${mode}`);
+		const initialModel = switchingRuntime.getModel(initial.provider, initial.provider);
+		const nextModel = switchingRuntime.getModel(next.provider, next.provider);
+		if (!initialModel || !nextModel) throw new Error("Missing switch fixtures");
+		const results: boolean[] = [];
+		const selected: string[] = [];
+		const core = createDelegationService({
+			delegationRoot,
+			scope: `extension-switch-${mode}`,
+			resolveParent: () => ({
+				cwd: parentCwd,
+				model: initialModel,
+				thinkingLevel: "off",
+				modelRuntime: switchingRuntime,
+			}),
+			...(mode === "admitted" ? { isProviderAllowed: () => true } : {}),
+			childBaseExtensionFactories: [
+				(pi) => {
+					pi.on("model_select", (event) => {
+						selected.push(event.model.provider);
+					});
+					pi.on("session_start", async () => {
+						results.push(await pi.setModel(nextModel));
+					});
+					pi.on("before_agent_start", async () => {
+						results.push(await pi.setModel(initialModel));
+					});
+				},
+			],
+		});
+		try {
+			const child = await core.createChild(subagentSpec());
+			expect(results).toEqual([true]);
+			expect(selected).toEqual([next.provider]);
+			initial.setResponses([fauxAssistantMessage("SWITCHED_BACK")]);
+			expect((await child.runQueued("switch back from extension")).finalText).toBe("SWITCHED_BACK");
+			expect(results).toEqual([true, true]);
+			expect(selected).toEqual([next.provider, initial.provider]);
+			expect(
+				SessionManager.open(child.record.sessionFile)
+					.getEntries()
+					.filter((entry) => entry.type === "model_change")
+					.map((entry) => entry.provider),
+			).toEqual([initial.provider, next.provider, initial.provider]);
+		} finally {
+			await core.disposeChildrenOf(parent.sessionId);
+		}
+	},
+);
