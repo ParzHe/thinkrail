@@ -49,7 +49,10 @@ ourselves and never surface a credential value over the wire.
     catalog's per-model `WireModel.auth` projection so a provider row and a picker row never disagree. Its runtime reads are restricted to the generation's provider-id allowlist captured before
     the opaque Central extension loads (after invariant host registrations), plus any `custom-*` provider the
     runtime knows now that is not opaque, plus the generation's `extensionProviderIds` that are not opaque
-    (`statusProviderIds`), so a custom server saved after the generation started counts as connected without
+    (`statusProviderIds`). The deduplicated final union excludes `agent.isHiddenProvider` ids, even if
+    an extension reintroduces one: hidden ids reach neither status refresh nor credential/OAuth projection
+    nor final rows. Allowed custom/extension providers and Central overlap retain their ordinary behavior,
+    so a custom server saved after the generation started counts as connected without
     a host restart, and a provider a user's pi extension registered is an ordinary row (named by that
     extension) that counts as a model source for onboarding (#1351): providers Central *introduces*
     never become rows or cross the wire, and an id that is both Central and a user extension's stays

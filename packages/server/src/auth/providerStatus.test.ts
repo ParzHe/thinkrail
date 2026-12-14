@@ -53,6 +53,19 @@ test("user extension providers join the status allowlist, Central wins on overla
 	).toEqual(["anthropic", "vertex-ext", "custom-gw-1a2b3c"]);
 });
 
+test("hidden providers cannot rejoin the final status universe through extensions or the allowlist", () => {
+	for (const allowlist of [new Set(["anthropic"]), new Set(["anthropic", "google-ai-ultra"])]) {
+		expect(
+			statusProviderIds(
+				allowlist,
+				new Set(["anthropic", "central-only"]),
+				["google-ai-ultra", "custom-gw-test", "central-only"],
+				new Set(["google-ai-ultra", "allowed-extension", "central-only"]),
+			),
+		).toEqual(["anthropic", "allowed-extension", "custom-gw-test"]);
+	}
+});
+
 describe("buildProviderReport", () => {
 	test("empty runtime carries the closed Central state and install plan", () => {
 		expect(buildProviderReport(sources())).toEqual({

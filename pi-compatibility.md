@@ -93,6 +93,14 @@ one upstream regression on Windows is accepted without a workaround. The evidenc
   models on OpenAI and Azure. Release notes must list the default moves above and advise users to check
   their default and restored-chat model; unavailable models follow the selection rules in
   [[submodule-server-agent]].
+- **Integration re-check for #1681.** The installed 1.9.1 exports and implementation still meet no
+  removal gate; the prior matching-version audit above is retained. Delegation now applies the host's
+  provider exclusion independently at candidate selection and child/resource admission, including the
+  actual SDK-selected fallback before extension startup. SDK construction selects from configured-auth
+  metadata without dispatching a request; its cache warmer starts only inside the stream callback.
+  The final provider-status union is filtered after extension registrations are included. The current
+  remote catalog track supplies Astra to 1.9.1; the old track's successful HTTP response is not a
+  refresh-error diagnostic. No version spoofing or separate catalog engine is introduced.
 - **Not verified locally:** anything on Windows (the accepted gap, `cross-spawn` quoting); the Windows
   smoke jobs in CI cover the package suites there.
 
@@ -250,8 +258,8 @@ restart and toggle-reload regressions on upgrades.
   - `SettingsManager.save()` / `saveProjectSettings()` silently skip a scope whose file failed to parse
     (private `*SettingsLoadError`); `drainErrors()` is the only signal, so mutations read it per scope
     before writing. **Gate:** a save that reports the skip.
-  - pi's extension-factory cache is process-wide and is cleared only by a loaded loader's `reload()`;
-    `clearExtensionCache` is not exported. `advancePiExtensionCache` reloads an empty loader twice
+  - pi's extension-factory cache is process-wide and clears on a loaded loader's `reload()` or a
+    cached-loader cwd change; `clearExtensionCache` is not exported. `advancePiExtensionCache` reloads an empty loader twice
     before the boot runtime and before the install probe. **Gate:** an exported clearer or a per-loader
     cache.
   Also relied on: `SettingsManager.getGlobalSettings` / `getProjectSettings` are the only reads pi's
@@ -428,7 +436,8 @@ restart and toggle-reload regressions on upgrades.
   only. Forks and other apps must register their own client"; pi-ai keeps the provider out of
   `builtinProviders()` for that reason, and `ModelRuntime.create` has no option to leave it out. The host
   therefore hides it (a product decision, not a defect workaround): its models never pass
-  `settledAvailableModels`, the `provider.status` allowlist omits it, and `startLogin` refuses it. Agent resolution uses the calling parent's retained
+  `settledAvailableModels`, the final `provider.status` union omits it even if user extensions
+  re-register it, and `startLogin` refuses it. Agent resolution uses the calling parent's retained
   generation's filtered candidates; the delegation service separately refuses the provider at child
   and resource admission, including reopen and the actual SDK-selected fallback before extensions
   start. Both portable hooks are optional and preserve standalone pi behavior. Parent sessions set
@@ -438,6 +447,16 @@ restart and toggle-reload regressions on upgrades.
   Direct extension compaction must honor the same unavailable state before abort/auth work, and
   parent/child `setModel` admission must reject hidden providers before auth or transcript writes.
   Re-check the SDK extension callbacks' dispatch through those session methods on upgrades.
+  `piRuntime` additionally guards each created runtime immediately after `ModelRuntime.create`, before
+  initializers/extensions: `getAuth` rejects both provider-id and model overloads before calling pi (MCP
+  token expansion uses `ModelRegistry.getApiKeyForProvider` → `getAuth(string)`), and `resolveModel`
+  rejects a returned hidden physical route even when the selected virtual model is allowed. Installed
+  pi 1.9.1's original `resolveModel` only checks physical-model/configured-auth snapshots, not resolved
+  credentials; re-check this ordering on upgrades. Direct streaming and compaction's physical dispatch
+  must still pass through `getAuth(model)` even with explicit request keys. These instance guards do
+  not change availability snapshots or introduce another policy cache, and survive on retained
+  generations. Run `runtimePolicy.test.ts` for actual virtual routing, the MCP registry adapter,
+  zero hidden original-auth/dispatch calls, and allowed requests across a generation activation.
   Portable delegation applies its optional policy through a child-local runtime view, leaving borrowed
   runtimes and hooks-absent standalone services unchanged. Re-check that runtime request methods still
   preserve `this` through credential resolution and routing, use ordinary properties rather than
@@ -447,7 +466,10 @@ restart and toggle-reload regressions on upgrades.
   `googleAiUltraProvider(client)`), or upstream confirms that pi's client covers applications embedding
   the SDK. On upgrades re-check that `model-runtime.js` still registers it under that id, and whether a
   create option to exclude it or to pass a client appeared; run `modelAvailability.test.ts` (it asserts
-  pi itself lists the models with a stored sign-in) and the `startLogin` case in `providerLogin.test.ts`.
+  pi itself lists the models with a stored sign-in), `providerStatus.test.ts`, the `startLogin` case in
+  `providerLogin.test.ts`, host `delegation.test.ts` / `runtimeGenerations.test.ts`, and the portable
+  delegation/subagents suites (zero denied-provider dispatch, resource reopen and standalone defaults),
+  plus the startup user/custom-message cases in `runtimeGenerations.test.ts`.
 - **Restored model selection** — [[submodule-server-agent]], `piBranchSelection` in
   `agentSessionManager.ts`. A reopened chat is checked against its saved model before pi restores it,
   and that must be pi's virtual-aware `getBranchSelection` (a registered virtual `model_change` holds

@@ -124,11 +124,33 @@ async function createRuntimeOfflineByDefault(): Promise<ModelRuntime> {
 	const prior = process.env.PI_OFFLINE;
 	process.env.PI_OFFLINE = "1";
 	try {
-		return await ModelRuntime.create({ allowModelNetwork: false });
+		const runtime = await ModelRuntime.create({ allowModelNetwork: false });
+		installRuntimeAdmission(runtime);
+		return runtime;
 	} finally {
 		if (prior === undefined) delete process.env.PI_OFFLINE;
 		else process.env.PI_OFFLINE = prior;
 	}
+}
+
+function installRuntimeAdmission(runtime: ModelRuntime): void {
+	const admitProvider = (provider: string): void => {
+		if (isHiddenProvider(provider)) throw new Error("The model provider is unavailable");
+	};
+	const getAuth = runtime.getAuth.bind(runtime);
+	runtime.getAuth = async (
+		target: string | Parameters<ModelRuntime["getAuth"]>[0],
+		overrides?: Parameters<ModelRuntime["getAuth"]>[1],
+	) => {
+		admitProvider(typeof target === "string" ? target : target.provider);
+		return typeof target === "string" ? getAuth(target, overrides) : getAuth(target, overrides);
+	};
+	const resolveModel = runtime.resolveModel.bind(runtime);
+	runtime.resolveModel = async (...args) => {
+		const route = await resolveModel(...args);
+		admitProvider(route.model.provider);
+		return route;
+	};
 }
 
 async function createRuntimeWithExtensions(

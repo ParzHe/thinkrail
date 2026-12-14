@@ -194,11 +194,22 @@ re-opened transcripts provider-valid.
     agree with pi's aliases there.
     It also owns the **hidden providers** (`isHiddenProvider`, today only `google-ai-ultra`): a provider pi
     ships that ThinkRail does not offer. Its models never pass the snapshot read, it is left out of the
-    generation's `provider.status` allowlist, delegation refuses admission even with stored credentials,
-    and `auth` refuses a sign-in for it, so a sign-in the pi CLI
+    generation's `provider.status` allowlist and auth's final status union, delegation refuses admission
+    even with stored credentials, and `auth` refuses a sign-in for it, so a sign-in the pi CLI
     stored for it reaches no picker, default or run, and a chat saved on one of its models opens as "saved
-    model unavailable". Pi's own availability pass still sees that credential; the host does not patch pi's
-    runtime to drop the provider. Pi 1.9.0's Google AI Ultra plan signs in with pi's own Google OAuth client, which pi's
+    model unavailable". Pi's own availability pass still sees that credential; the host does not drop
+    the provider or rewrite its snapshots. Immediately after `ModelRuntime.create`, before the generation
+    initializer or any extension runs, `piRuntime` installs instance-owned admission guards using the same
+    `isHiddenProvider` predicate: both `getAuth(providerId)` and `getAuth(model)` reject before the original
+    method can resolve credentials (including MCP's `ModelRegistry.getApiKeyForProvider` string path), and
+    `resolveModel` rejects a returned physical route to a hidden provider before callers can authenticate,
+    record the route, or dispatch. Pi's original route resolution only reads physical-model and
+    configured-auth snapshots; it must not start credential resolution. Direct streams and compaction's
+    eventual physical dispatch also call guarded `getAuth`, so an allowed virtual selection is not an
+    admission bypass. Guards add no cache or policy state, preserve auth overrides and allowed routes,
+    and remain on retained runtimes after generation activation. `runtimePolicy.test.ts` pins these SDK
+    seams, zero original hidden auth/dispatch work, and allowed work on old and new generations.
+    Pi 1.9.0's Google AI Ultra plan signs in with pi's own Google OAuth client, which pi's
     source describes as approved by Google for pi only ("forks and other apps must register their own
     client"); offering it from a JetBrains app is a product and compliance decision, taken as "hide" for
     now (removal gate in [[pi-compatibility]]).
