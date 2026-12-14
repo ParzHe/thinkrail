@@ -182,7 +182,8 @@ re-opened transcripts provider-valid.
     agree with pi's aliases there.
     It also owns the **hidden providers** (`isHiddenProvider`, today only `google-ai-ultra`): a provider pi
     ships that ThinkRail does not offer. Its models never pass the snapshot read, it is left out of the
-    generation's `provider.status` allowlist, and `auth` refuses a sign-in for it, so a sign-in the pi CLI
+    generation's `provider.status` allowlist, delegation refuses admission even with stored credentials,
+    and `auth` refuses a sign-in for it, so a sign-in the pi CLI
     stored for it reaches no picker, default or run, and a chat saved on one of its models opens as "saved
     model unavailable". Pi's own availability pass still sees that credential; the host does not patch pi's
     runtime to drop the provider. Pi 1.9.0's Google AI Ultra plan signs in with pi's own Google OAuth client, which pi's
@@ -1020,7 +1021,13 @@ re-opened transcripts provider-valid.
     decision #23), including the exact `ModelRuntime` retained by that parent session. Existing
     parents and their children therefore stay on their runtime generation across a Central change,
     while parents created afterward project the new generation. The host-wide `getPiRuntime` resolver
-    is passed as the core's dynamic fallback rather than captured at service creation. One
+    is passed as the core's dynamic fallback rather than captured at service creation. Agent candidate
+    resolution uses `getAvailableModels(ctx)` with the calling parent's retained generation's
+    `settledAvailableModels`, only after workspace/resource eligibility succeeds; absent or ineligible
+    parents return no candidates, never the global generation or raw registry. Definition pins retain
+    precedence over invocation overrides. The service binds `isProviderAllowed` to `!isHiddenProvider`:
+    this static provider-only admission applies to parent and direct resource callers independently of
+    candidate resolution, without repeating account-availability checks. One
     `DelegationService` per workspace is cached (`delegationServiceFor`, synchronous — nothing awaits
     at bind time). A parented run's spend is appended to the live parent as pi `usage` entries
     (`kind: "subagent"`, `note` = child session id; only the cost total is known), each publishing

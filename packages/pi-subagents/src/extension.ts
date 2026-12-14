@@ -1,3 +1,4 @@
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type {
 	ExtensionAPI,
 	ExtensionContext,
@@ -31,6 +32,7 @@ export type SubagentCompletionDetails = DelegationRunDetails & { delivery?: Comp
 const MAX_RESULT_CHARS = 50_000;
 
 export interface SubagentsExtensionOptions {
+	getAvailableModels?: (ctx: ExtensionContext) => readonly Model<Api>[];
 	service?: DelegationService;
 	delegationRoot?: string;
 	scope?: string;
@@ -341,7 +343,9 @@ ${known}`,
 					const service = serviceFor(ctx);
 					const mapping = toSpawnMapping(definition, {
 						cwd: ctx.cwd,
-						availableModels: ctx.modelRegistry.getAvailable(),
+						availableModels: options.getAvailableModels
+							? options.getAvailableModels(ctx)
+							: ctx.modelRegistry.getAvailable(),
 						...(params.model !== undefined ? { model: params.model } : {}),
 					});
 					const child = await service.createChild({

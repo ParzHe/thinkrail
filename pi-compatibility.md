@@ -428,7 +428,10 @@ restart and toggle-reload regressions on upgrades.
   only. Forks and other apps must register their own client"; pi-ai keeps the provider out of
   `builtinProviders()` for that reason, and `ModelRuntime.create` has no option to leave it out. The host
   therefore hides it (a product decision, not a defect workaround): its models never pass
-  `settledAvailableModels`, the `provider.status` allowlist omits it, and `startLogin` refuses it.
+  `settledAvailableModels`, the `provider.status` allowlist omits it, and `startLogin` refuses it. Agent resolution uses the calling parent's retained
+  generation's filtered candidates; the delegation service separately refuses the provider at child
+  and resource admission, including reopen and the actual SDK-selected fallback before extensions
+  start. Both portable hooks are optional and preserve standalone pi behavior.
   Portable delegation applies its optional policy through a child-local runtime view, leaving borrowed
   runtimes and hooks-absent standalone services unchanged. Re-check that runtime request methods still
   preserve `this` through credential resolution and routing, use ordinary properties rather than

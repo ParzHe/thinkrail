@@ -34,7 +34,8 @@ choice was settled: the decision log below.
   Default and legacy factories own their completion lifetime per factory invocation: reload ends that
   lifetime, while parent-turn abort does not. Late tool updates are dropped by Pi after the tool returns.
 - `createSubagentsExtension(options?)` — the compatible runner-scoped extension factory. Options include
-  `service?`, `delegationRoot?`, `scope?`, `isEnabled?`, `isAgentEnabled?(name)`, and `canDeliverCompletion?`.
+  `service?`, `delegationRoot?`, `scope?`, `isEnabled?`, `isAgentEnabled?(name)`, `canDeliverCompletion?`,
+  and `getAvailableModels?(ctx: ExtensionContext): readonly Model<Api>[]`.
 - `createSubagents(options: SubagentsExtensionOptions & { service: DelegationService })` — an explicitly
   retained, portable parent owner exposing only `extension`, `flushCompletions({ atTurnEnd? })` and
   synchronous `dispose()`. Its injected service remains embedder-owned. One immutable parent identity is established
@@ -147,7 +148,10 @@ review and thread semantics stay outside this portable role.
 The effective reference follows definition pin → invocation model → parent inheritance. A pin discards
 the invocation reference, including its thinking suffix, without resolving it. Both sources share one
 resolver over the session's available models; no provider substitution, custom model synthesis or
-parent fallback is permitted for an unresolved selection.
+parent fallback is permitted for an unresolved selection. `getAvailableModels(ctx)`, when supplied,
+is the sole candidate and diagnostic-suggestion source, including when it returns an empty array.
+Only omission uses `ctx.modelRegistry.getAvailable()`. This portable resolution hook is not an
+admission boundary: core provider admission independently guards inherited and resolved selections.
 
 Resolution tiers, the first with any candidate deciding (never falling through to a looser one):
 qualified exact `provider/id` → exact id → id prefix → informal word match. The text before the

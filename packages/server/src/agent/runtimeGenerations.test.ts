@@ -4,7 +4,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
-import { createFauxCore, fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
+import {
+	createFauxCore,
+	fauxAssistantMessage,
+	fauxToolCall,
+} from "@earendil-works/pi-ai/providers/faux";
 import { ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
 import { defaultSessionDirFor, writeFixtureSession } from "../history/testFixtures";
 import {
@@ -19,6 +23,7 @@ import {
 	toWireModel,
 	usePiRuntime,
 } from "./agentSessionManager";
+import { delegationServiceFor } from "./delegation";
 import { refreshModelListings } from "./modelAvailability";
 import { fixtureProviderExtensionSource } from "./packages/testFixtures";
 import {
@@ -167,6 +172,54 @@ async function reopenAfterTeardown(sessionId: string, workspaceId: string, sessi
 }
 
 describe("PI runtime generations", () => {
+	test("Agent resolution uses the calling parent's retained candidates after a generation flip", async () => {
+		mkdirSync(join(agentDir, "agents"), { recursive: true });
+		writeFileSync(
+			join(agentDir, "agents", "generation-probe.md"),
+			"---\nname: generation-probe\ndescription: Probe retained models\n---\nReport.\n",
+		);
+		const parent = await liveSession();
+		await activateRuntime(await runtimeWithReplacement());
+		const service = delegationServiceFor("workspace-generation");
+		const children: string[] = [];
+		const unsubscribe = service.onLifecycle((event) => {
+			if (event.type === "child-created") children.push(event.record.sessionId);
+		});
+		try {
+			faux.setResponses([
+				fauxAssistantMessage(
+					fauxToolCall("Agent", {
+						subagent_type: "generation-probe",
+						task: "Probe.",
+						model: "replacement-faux/replacement-model",
+					}),
+				),
+				fauxAssistantMessage("REJECTED_NEW_GENERATION"),
+			]);
+			await promptSession(parent.sessionId, "try the new generation model");
+			expect(children).toEqual([]);
+			faux.setResponses([
+				fauxAssistantMessage(
+					fauxToolCall("Agent", {
+						subagent_type: "generation-probe",
+						task: "Probe.",
+						model: "generation-faux/generation-model",
+					}),
+				),
+				fauxAssistantMessage("RETAINED_CHILD"),
+				fauxAssistantMessage("RETAINED_PARENT"),
+			]);
+			await promptSession(parent.sessionId, "use the retained generation model");
+			expect(children).toHaveLength(1);
+			const childId = children[0];
+			if (!childId) throw new Error("expected retained child");
+			expect(service.findChild(childId)?.snapshot?.details.model).toBe(
+				"generation-faux/generation-model",
+			);
+		} finally {
+			unsubscribe();
+		}
+	});
 	test("publishes a candidate for new work while a live chat retains its old runtime", async () => {
 		const session = await liveSession();
 		const candidate = await runtimeWithFaux(false);

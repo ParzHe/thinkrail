@@ -27,6 +27,7 @@ import { trashFile } from "../trash";
 import {
 	buildSessionSettings,
 	canUseSessionResources,
+	getSessionRuntimeGeneration,
 	liveParentContext,
 	recordSessionUsage,
 	scheduleSessionStatePublish,
@@ -37,7 +38,8 @@ import {
 	childExtensionFactories,
 	childInstalledExtensionFactories,
 } from "./extensions";
-import { getPiRuntime } from "./piRuntime";
+import { isHiddenProvider } from "./modelAvailability";
+import { getPiRuntime, settledAvailableModels } from "./piRuntime";
 import { isHostResourceId, isPiSessionId } from "./resourceIdentity";
 import {
 	createRunUsageRecorder,
@@ -107,6 +109,7 @@ export function delegationServiceFor(workspaceId: string): DelegationService {
 			delegationRoot: delegationRootDir(),
 			scope: workspaceId,
 			modelRuntime: getPiRuntime,
+			isProviderAllowed: (providerId) => !isHiddenProvider(providerId),
 			childBaseExtensionFactories: childBaseExtensionFactories(),
 			childExtensionFactories: childExtensionFactories(workspaceId),
 			childInstalledExtensionFactories: childInstalledExtensionFactories(),
@@ -146,6 +149,12 @@ export function subagentsFor(
 		isEnabled,
 		canDeliverCompletion,
 		isAgentEnabled,
+		getAvailableModels: (ctx) => {
+			const sessionId = ctx.sessionManager.getSessionId();
+			if (!canUseSessionResources(sessionId, workspaceId)) return [];
+			const generation = getSessionRuntimeGeneration(sessionId);
+			return generation ? settledAvailableModels(generation.runtime) : [];
+		},
 	});
 }
 

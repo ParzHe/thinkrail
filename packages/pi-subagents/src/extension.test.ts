@@ -1980,3 +1980,92 @@ test("a rejected waking send keeps the wake for the retry instead of losing it",
 		await closeSession(session);
 	}
 });
+
+test.each([
+	{ role: "worker", reference: "fauxb/fauxb", empty: false },
+	{ role: "worker", reference: "fauxb/fauxb:xhigh", empty: false },
+	{ role: "bg-runner", reference: undefined, empty: false },
+	{ role: "worker", reference: "fauxb/fauxb", empty: true },
+	{ role: "worker", reference: "faux", empty: false },
+])(
+	"candidate callback exclusively controls selection and suggestions: %p",
+	async ({ role, reference, empty }) => {
+		const candidates = empty
+			? []
+			: runtime.getAvailableSnapshot().filter((model) => model.provider !== "fauxb");
+		let callbackParent: string | undefined;
+		const session = await makeSession(
+			undefined,
+			service,
+			createSubagentsExtension({
+				service,
+				getAvailableModels: (ctx) => {
+					callbackParent = ctx.sessionManager.getSessionId();
+					return candidates;
+				},
+			}),
+		);
+		const before = fauxB.state.callCount;
+		try {
+			fauxA.setResponses([
+				fauxAssistantMessage(
+					fauxToolCall("Agent", {
+						subagent_type: role,
+						task: "Do not dispatch excluded providers.",
+						...(reference ? { model: reference } : {}),
+					}),
+				),
+				fauxAssistantMessage("SELECTION_REFUSED"),
+			]);
+			await session.prompt("Try delegation");
+			expect(callbackParent).toBe(session.sessionId);
+			const result = session.messages.filter((message) => message.role === "toolResult").at(-1);
+			expect(result?.isError).toBe(true);
+			const diagnostic = lastToolResultText(session);
+			const suggestions =
+				diagnostic.split("Available models: ")[1] ?? diagnostic.split("matches ")[1] ?? "";
+			expect(suggestions).not.toContain("fauxb/fauxb");
+			if (empty) {
+				expect(diagnostic).not.toContain("fauxa/fauxa");
+				expect(diagnostic).not.toContain("fauxreasoner/fauxreasoner");
+			}
+			expect(service.childrenOf(session.sessionId)).toEqual([]);
+			expect(fauxB.state.callCount - before).toBe(0);
+		} finally {
+			await service.disposeChildrenOf(session.sessionId);
+			liveParents.delete(session.sessionId);
+			session.dispose();
+		}
+	},
+);
+
+test("an allowed definition pin wins over an excluded invocation with candidate filtering", async () => {
+	const session = await makeSession(
+		undefined,
+		service,
+		createSubagentsExtension({
+			service,
+			getAvailableModels: () =>
+				runtime.getAvailableSnapshot().filter((model) => model.provider === "fauxb"),
+		}),
+	);
+	try {
+		fauxA.setResponses([
+			fauxAssistantMessage(
+				fauxToolCall("Agent", {
+					subagent_type: "bg-runner",
+					task: "Use the allowed pin.",
+					model: "fauxa/fauxa:xhigh",
+				}),
+			),
+			fauxAssistantMessage("DONE"),
+		]);
+		fauxB.setResponses([fauxAssistantMessage("ALLOWED_PIN")]);
+		await session.prompt("Delegate");
+		expect(service.childrenOf(session.sessionId)[0]?.snapshot?.details.model).toBe("fauxb/fauxb");
+	} finally {
+		await service.disposeChildrenOf(session.sessionId);
+		liveParents.delete(session.sessionId);
+		session.dispose();
+	}
+});

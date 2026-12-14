@@ -34,12 +34,15 @@ import {
 	disposeAllSessions,
 	getSessionStats,
 	liveParentContext,
+	promptSession,
 	recordSessionUsage,
 	removeSession,
 	removeWorkspaceSessions,
 	setSessionManagerFactory,
+	setSessionModel,
 	setSessionPublisher,
 	settleSessionsForShutdown,
+	toWireModel,
 } from "./agentSessionManager";
 import {
 	delegationRootDir,
@@ -128,6 +131,123 @@ afterAll(() => {
 	if (priorOffline === undefined) delete process.env.PI_OFFLINE;
 	else process.env.PI_OFFLINE = priorOffline;
 	for (const dir of tmpDirs) rmSync(dir, { recursive: true, force: true });
+});
+
+test("stored hidden credentials cannot admit Agent or direct children while an allowed pin wins", async () => {
+	const credentials = new InMemoryCredentialStore();
+	await credentials.modify("google-ai-ultra", async () => ({
+		type: "oauth",
+		access: "access",
+		refresh: "refresh",
+		expires: Date.now() + 3_600_000,
+	}));
+	const runtime = await ModelRuntime.create({
+		credentials,
+		modelsPath: null,
+		allowModelNetwork: false,
+	});
+	let deniedDispatches = 0;
+	const config = {
+		api: faux.api,
+		baseUrl: "http://faux.local",
+		models: faux.models,
+		streamSimple: faux.streamSimple,
+	};
+	runtime.registerProvider("faux", { ...config, apiKey: "faux" });
+	runtime.registerProvider("google-ai-ultra", {
+		...config,
+		streamSimple: (...args) => {
+			deniedDispatches++;
+			return faux.streamSimple(...args);
+		},
+	});
+	await runtime.refresh({ allowNetwork: false });
+	expect(runtime.getAvailableSnapshot().some((model) => model.provider === "google-ai-ultra")).toBe(
+		true,
+	);
+	const agents = join(process.env.PI_CODING_AGENT_DIR ?? "", "agents");
+	mkdirSync(agents, { recursive: true });
+	const definitions = [
+		["hidden-probe", "google-ai-ultra/faux"],
+		["allowed-probe", "faux/faux"],
+		["unpinned-probe", undefined],
+	] as const;
+	for (const [name, model] of definitions)
+		writeFileSync(
+			join(agents, `${name}.md`),
+			`---\nname: ${name}\ndescription: Provider admission probe\n${model ? `model: ${model}\n` : ""}---\nReport.\n`,
+		);
+	configurePiRuntime(runtime);
+	const workspaceId = "ws-hidden-admission";
+	let sessionId: string | undefined;
+	try {
+		({ sessionId } = await createSession({
+			cwd: tmpDir("trdel-hidden-"),
+			workspaceId,
+			model: toWireModel(faux.getModel()),
+		}));
+		const service = delegationServiceFor(workspaceId);
+		const events: string[] = [];
+		const unsubscribe = service.onLifecycle((event) => events.push(event.type));
+		try {
+			await expect(
+				setSessionModel(
+					sessionId,
+					toWireModel({ ...faux.getModel(), provider: "google-ai-ultra" }),
+				),
+			).rejects.toThrow();
+			await expect(
+				service.createChild({
+					parent: sessionId,
+					visibility: "hidden",
+					info: { createdBy: "test" },
+					session: { model: { provider: "google-ai-ultra", id: "faux" } },
+				}),
+			).rejects.toMatchObject({ code: "model-unavailable" });
+			await expect(
+				service.registerResource("hidden-resource", {
+					kind: "runtime",
+					cwd: tmpDir("trdel-resource-"),
+					modelRuntime: runtime,
+					model: { provider: "google-ai-ultra", id: "faux" },
+				}),
+			).rejects.toMatchObject({ code: "model-unavailable" });
+			for (const params of [
+				{ subagent_type: "hidden-probe" },
+				{ subagent_type: "unpinned-probe", model: "google-ai-ultra/faux:max" },
+			]) {
+				faux.setResponses([
+					fauxAssistantMessage(fauxToolCall("Agent", { ...params, task: "Probe." })),
+					fauxAssistantMessage("DENIED"),
+				]);
+				await promptSession(sessionId, "try the forbidden provider");
+			}
+			expect(events).toEqual([]);
+			expect(service.childrenOf(sessionId)).toEqual([]);
+			expect(deniedDispatches).toBe(0);
+			faux.setResponses([
+				fauxAssistantMessage(
+					fauxToolCall("Agent", {
+						subagent_type: "allowed-probe",
+						task: "Probe.",
+						model: "google-ai-ultra/faux",
+					}),
+				),
+				fauxAssistantMessage("ALLOWED_CHILD"),
+				fauxAssistantMessage("ALLOWED_PARENT"),
+			]);
+			await promptSession(sessionId, "use the allowed pin");
+			expect(service.childrenOf(sessionId)).toHaveLength(1);
+			expect(service.childrenOf(sessionId)[0]?.snapshot?.details.model).toBe("faux/faux");
+			expect(deniedDispatches).toBe(0);
+		} finally {
+			unsubscribe();
+		}
+	} finally {
+		if (sessionId) await removeSession(sessionId);
+		configurePiRuntime(baseRuntime);
+		for (const [name] of definitions) rmSync(join(agents, `${name}.md`), { force: true });
+	}
 });
 
 test("host embedding: projection, per-workspace service, transcript store, cascades, retention", async () => {
