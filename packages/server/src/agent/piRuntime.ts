@@ -143,6 +143,7 @@ function installRuntimeAdmission(runtime: ModelRuntime): void {
 		overrides?: Parameters<ModelRuntime["getAuth"]>[1],
 	) => {
 		admitProvider(typeof target === "string" ? target : target.provider);
+		// Narrow the union to select the matching getAuth overload.
 		return typeof target === "string" ? getAuth(target, overrides) : getAuth(target, overrides);
 	};
 	const resolveModel = runtime.resolveModel.bind(runtime);

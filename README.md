@@ -111,6 +111,8 @@ Download the `thinkrail-desktop-*` asset for your platform:
   sudo apt install libgtk-3-0 libwebkit2gtk-4.1-0 libayatana-appindicator3-1 librsvg2-2 libnotify-bin
   ```
 
+**Windows Git Bash limitation in the Pi 1.9.1 upgrade:** Stop, command timeout, or session/application shutdown can terminate the shell while leaving a program it started running. This affects agent shell commands and background commands under Git Bash/MSYS2/Cygwin bash; check for and terminate leftover programs independently. WSL and PowerShell are not affected by this specific transport regression. See the [compatibility record](pi-compatibility.md#process-termination-under-git-bash-on-windows) and [upstream Pi issue](https://github.com/earendil-works/pi/issues/9129).
+
 There are two update channels: stable and nightly. In the ThinkRail desktop app, you can check them in **Settings → Updates**: **Download** → **Install & Restart**.
 ### Command line
 

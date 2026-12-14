@@ -1,4 +1,4 @@
-import { afterAll, expect, spyOn, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,7 +9,21 @@ import { createDelegationService, type ResourceDelegation } from "../index";
 import { withProviderPolicy } from "./runtime-policy";
 
 const root = mkdtempSync(join(tmpdir(), "delegation-policy-"));
-afterAll(() => rmSync(root, { recursive: true, force: true }));
+let priorAgentDir: string | undefined;
+let priorOffline: string | undefined;
+beforeAll(() => {
+	priorAgentDir = process.env.PI_CODING_AGENT_DIR;
+	priorOffline = process.env.PI_OFFLINE;
+	process.env.PI_CODING_AGENT_DIR = join(root, "agent");
+	process.env.PI_OFFLINE = "1";
+});
+afterAll(() => {
+	if (priorAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+	else process.env.PI_CODING_AGENT_DIR = priorAgentDir;
+	if (priorOffline === undefined) delete process.env.PI_OFFLINE;
+	else process.env.PI_OFFLINE = priorOffline;
+	rmSync(root, { recursive: true, force: true });
+});
 
 async function setup() {
 	const faux = createFauxCore({
